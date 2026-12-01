@@ -43,7 +43,11 @@ class Settings(BaseSettings):
     real rate depend on latency."""
 
     # --- refresh cadence ----------------------------------------------------
-    realtime_interval: float = 15.0
+    realtime_interval: float = 5.0
+    """Seconds between asking upstream for vehicles. Upstream makes a snapshot
+    every 10 s; asking more often than that is what keeps every snapshot and
+    serves it at most this many seconds old. At 15 s every third snapshot was
+    lost and the data arrived 2-12 s old."""
     static_rebuild_hour: int = 3
     """Local hour at which the static feed is rebuilt."""
 
