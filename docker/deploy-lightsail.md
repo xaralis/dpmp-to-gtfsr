@@ -19,7 +19,7 @@ Proto běžná instance s Dockerem a pojmenovaným volume.
 ## Instance
 
 Stačí nejmenší nabízený plán. Služba drží jízdní řád v paměti (~2 700 spojů)
-a jednou za 15 s zpracuje jeden HTTP dotaz; obraz má 208 MB.
+a jednou za 5 s zpracuje jeden HTTP dotaz; obraz má 208 MB.
 
 1. Vytvoř instanci **Linux/Unix → OS Only → Debian 12**.
 2. V *Networking* povol příchozí **HTTP (80)** a **HTTPS (443)**. Port 8000
