@@ -35,7 +35,7 @@ class FakeRouter:
         self.calls = 0
 
     def get_route_geometry(
-        self, coordinates: list[tuple[float, float]]
+        self, coordinates: list[tuple[float, float]], ignore_oneways: bool = False
     ) -> tuple[list[str], list[float]]:
         self.calls += 1
         if self.fail:
@@ -193,6 +193,149 @@ def test_an_unreachable_router_yields_no_shapes_rather_than_failing(tmp_path: Pa
         FakeRouter(fail=True),  # type: ignore[arg-type]
     )
     assert shapes == {}
+
+
+# --- detours ----------------------------------------------------------------
+
+# Náměstí Republiky -> Masarykovo nám.: 546 m apart, which the bus costing made
+# a 3.2 km loop round the centre because of one-way streets buses may take.
+REPUBLIKY = (50.037947, 15.777182)
+MASARYKOVO = (50.037535, 15.769565)
+
+
+class DetourRouter:
+    """Routes the stop pair round a loop, and along the street only when asked
+    to ignore one-way streets."""
+
+    def __init__(
+        self, loop: float = 3217.0, direct: float = 805.0, fail_again: bool = False
+    ) -> None:
+        self.loop = loop
+        self.direct = direct
+        self.fail_again = fail_again
+        self.calls: list[bool] = []
+
+    def get_route_geometry(
+        self, coordinates: list[tuple[float, float]], ignore_oneways: bool = False
+    ) -> tuple[list[str], list[float]]:
+        self.calls.append(ignore_oneways)
+        if ignore_oneways and self.fail_again:
+            raise RoutingError("router unreachable")
+        count = len(coordinates) - 1
+        if ignore_oneways:
+            return [LEG_B] * count, [self.direct] * count
+        return [LEG_A] * count, [self.loop] * count
+
+
+def test_a_detour_is_routed_again_with_one_way_streets_ignored(tmp_path: Path) -> None:
+    router = DetourRouter()
+    shapes = build_shapes(
+        {("S58", "S24"): [REPUBLIKY, MASARYKOVO]},
+        ShapeCache(tmp_path / "shapes.json"),
+        router,  # type: ignore[arg-type]
+    )
+    assert router.calls == [False, True]
+    assert shapes[("S58", "S24")].stop_distances == (0.0, 805.0)
+
+
+def test_a_real_long_way_round_is_kept(tmp_path: Path) -> None:
+    """Ignoring one-way streets that saves little is not taken: the way round
+    is likely real, and the one-way street really one way."""
+    router = DetourRouter(loop=3217.0, direct=3000.0)
+    shapes = build_shapes(
+        {("S58", "S24"): [REPUBLIKY, MASARYKOVO]},
+        ShapeCache(tmp_path / "shapes.json"),
+        router,  # type: ignore[arg-type]
+    )
+    assert shapes[("S58", "S24")].stop_distances == (0.0, 3217.0)
+
+
+def test_a_leg_near_the_straight_line_is_not_asked_for_again(tmp_path: Path) -> None:
+    router = DetourRouter(loop=700.0)
+    build_shapes(
+        {("S58", "S24"): [REPUBLIKY, MASARYKOVO]},
+        ShapeCache(tmp_path / "shapes.json"),
+        router,  # type: ignore[arg-type]
+    )
+    assert router.calls == [False]
+
+
+def test_a_detour_shared_by_sequences_is_asked_for_once(tmp_path: Path) -> None:
+    router = DetourRouter()
+    build_shapes(
+        {
+            ("S58", "S24"): [REPUBLIKY, MASARYKOVO],
+            ("S1", "S58", "S24"): [(50.05, 15.80), REPUBLIKY, MASARYKOVO],
+        },
+        ShapeCache(tmp_path / "shapes.json"),
+        router,  # type: ignore[arg-type]
+    )
+    assert router.calls.count(True) == 1
+
+
+def test_mended_shapes_are_not_asked_for_again_on_the_next_build(tmp_path: Path) -> None:
+    sequences = {("S58", "S24"): [REPUBLIKY, MASARYKOVO]}
+    cache_path = tmp_path / "shapes.json"
+    build_shapes(sequences, ShapeCache(cache_path), DetourRouter())  # type: ignore[arg-type]
+
+    again = DetourRouter()
+    shapes = build_shapes(sequences, ShapeCache(cache_path), again)  # type: ignore[arg-type]
+    assert again.calls == []
+    assert shapes[("S58", "S24")].stop_distances == (0.0, 805.0)
+
+
+def test_shapes_cached_before_the_repair_are_mended_on_the_next_build(tmp_path: Path) -> None:
+    """A cache from before detours were mended holds the loops; they are looked
+    at once, without routing the whole sequence again."""
+    sequences = {("S58", "S24"): [REPUBLIKY, MASARYKOVO]}
+    cache = ShapeCache(tmp_path / "shapes.json")
+    cache.put(shape_id_for(("S58", "S24")), [LEG_A], [3217.0])
+
+    router = DetourRouter()
+    shapes = build_shapes(sequences, cache, router)  # type: ignore[arg-type]
+    assert router.calls == [True]
+    assert shapes[("S58", "S24")].stop_distances == (0.0, 805.0)
+
+
+def test_a_detour_the_router_cannot_route_again_stays_and_is_tried_next_time(
+    tmp_path: Path,
+) -> None:
+    sequences = {("S58", "S24"): [REPUBLIKY, MASARYKOVO]}
+    cache_path = tmp_path / "shapes.json"
+    shapes = build_shapes(
+        sequences,
+        ShapeCache(cache_path),
+        DetourRouter(fail_again=True),  # type: ignore[arg-type]
+    )
+    assert shapes[("S58", "S24")].stop_distances == (0.0, 3217.0)
+
+    again = DetourRouter()
+    build_shapes(sequences, ShapeCache(cache_path), again)  # type: ignore[arg-type]
+    assert again.calls == [True]
+
+
+def test_the_router_asks_valhalla_to_ignore_one_way_streets_when_told(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    from dpmp_gtfs.static import shapes as shapes_module
+    from dpmp_gtfs.static.shapes import ValhallaRouter
+
+    sent: list[dict[str, Any]] = []
+
+    def post(url: str, json: dict[str, Any], **kwargs: object) -> httpx.Response:
+        sent.append(json)
+        body = {"trip": {"legs": [{"shape": LEG_B, "summary": {"length": 0.805}}]}}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(shapes_module.httpx, "post", post)
+    router = ValhallaRouter(delay=0)
+    router.get_route_geometry([REPUBLIKY, MASARYKOVO])
+    router.get_route_geometry([REPUBLIKY, MASARYKOVO], ignore_oneways=True)
+
+    assert "costing_options" not in sent[0]
+    assert sent[1]["costing_options"] == {"bus": {"ignore_oneways": True}}
 
 
 # --- wiring into the feed ---------------------------------------------------
