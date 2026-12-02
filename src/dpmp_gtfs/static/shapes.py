@@ -44,6 +44,18 @@ MAX_LOCATIONS = 10
 ("Exceeded max locations: 10"). A longer sequence goes as several requests that
 share a stop, so its legs still map one-to-one onto the gaps between stops."""
 
+DETOUR_FACTOR = 2.0
+DETOUR_SLACK_M = 300.0
+"""A leg longer than twice the straight line between its stops plus this is
+taken for a detour. In Pardubice they come from one-way streets that buses and
+trolleybuses may take both ways (``oneway:bus=no``, ``oneway:psv=no``), which
+the ``bus`` costing does not honour: Náměstí Republiky -> Masarykovo nám. came
+out as a 3.2 km loop round the centre instead of 0.8 km along Sukova třída."""
+
+REPAIR_GAIN = 0.7
+"""A leg routed again with one-ways ignored replaces the detour only when it is
+at most this share of its length, so a real long way round stays as it is."""
+
 
 def build_shapes(
     sequences: dict[StopSequence, list[LatLon]],
@@ -65,6 +77,9 @@ def build_shapes(
         )
 
     failures = 0
+    # Legs routed again, by their two stops: many sequences share the same
+    # detour, and each is asked for once.
+    rerouted: dict[tuple[LatLon, LatLon], tuple[str, float] | None] = {}
 
     for sequence, coordinates in sequences.items():
         key = keys[sequence]
@@ -80,6 +95,10 @@ def build_shapes(
             cache.put(key, legs, lengths)
         else:
             legs, lengths = cached
+
+        if not cache.is_repaired(key):
+            legs, lengths, complete = repair_detours(coordinates, legs, lengths, router, rerouted)
+            cache.put(key, legs, lengths, repaired=complete)
 
         try:
             shapes[sequence] = assemble_shape(key, legs, lengths)
@@ -97,6 +116,51 @@ def build_shapes(
 
     logger.info("built %d shapes covering %d stop sequences", len(shapes), len(sequences))
     return shapes
+
+
+def repair_detours(
+    coordinates: list[LatLon],
+    legs: list[str],
+    lengths: list[float],
+    router: ValhallaRouter,
+    rerouted: dict[tuple[LatLon, LatLon], tuple[str, float] | None],
+) -> tuple[list[str], list[float], bool]:
+    """Route each detour leg again with one-way streets ignored.
+
+    Only legs far longer than the straight line between their stops are asked
+    for again, one stop pair at a time, and the new way is kept only when it is
+    much shorter. ``rerouted`` remembers the answers by stop pair across
+    sequences. Gives the legs, their lengths, and whether every detour got an
+    answer; when the router fails the old leg stays and the shape is tried
+    again on the next build.
+    """
+    legs, lengths = list(legs), list(lengths)
+    complete = True
+
+    for index, (start, end) in enumerate(pairwise(coordinates)):
+        straight = _step_lengths([start, end])[0]
+        if lengths[index] <= DETOUR_FACTOR * straight + DETOUR_SLACK_M:
+            continue
+        pair = (start, end)
+        if pair not in rerouted:
+            try:
+                (leg,), (length,) = router.get_route_geometry([start, end], ignore_oneways=True)
+            except RoutingError as exc:
+                logger.warning("could not route a detour again: %s", exc)
+                complete = False
+                continue
+            rerouted[pair] = (leg, length) if length <= REPAIR_GAIN * lengths[index] else None
+            if rerouted[pair]:
+                logger.info(
+                    "detour of %.0f m between stops %.0f m apart replaced by %.0f m",
+                    lengths[index],
+                    straight,
+                    length,
+                )
+        if better := rerouted[pair]:
+            legs[index], lengths[index] = better
+
+    return legs, lengths, complete
 
 
 class ValhallaRouter:
@@ -119,12 +183,15 @@ class ValhallaRouter:
         self.timeout = timeout
         self.delay = delay
 
-    def get_route_geometry(self, coordinates: list[LatLon]) -> tuple[list[str], list[float]]:
+    def get_route_geometry(
+        self, coordinates: list[LatLon], ignore_oneways: bool = False
+    ) -> tuple[list[str], list[float]]:
         """Route through every coordinate in order.
 
         Returns each leg's encoded geometry and its length in metres. Legs map
         one-to-one onto the gaps between stops, which is what makes exact
-        per-stop distances possible.
+        per-stop distances possible. ``ignore_oneways`` lets the route take
+        one-way streets both ways, for the detours :func:`repair_detours` mends.
         """
         if len(coordinates) < 2:
             raise RoutingError("a shape needs at least two stops")
@@ -133,18 +200,24 @@ class ValhallaRouter:
         lengths: list[float] = []
         step = MAX_LOCATIONS - 1
         for start in range(0, len(coordinates) - 1, step):
-            part_legs, part_lengths = self._route(coordinates[start : start + MAX_LOCATIONS])
+            part_legs, part_lengths = self._route(
+                coordinates[start : start + MAX_LOCATIONS], ignore_oneways
+            )
             legs.extend(part_legs)
             lengths.extend(part_lengths)
         return legs, lengths
 
-    def _route(self, coordinates: list[LatLon]) -> tuple[list[str], list[float]]:
+    def _route(
+        self, coordinates: list[LatLon], ignore_oneways: bool = False
+    ) -> tuple[list[str], list[float]]:
         """One request's worth of :meth:`get_route_geometry`."""
-        payload = {
+        payload: dict[str, object] = {
             "locations": [{"lat": lat, "lon": lon, "type": "break"} for lat, lon in coordinates],
             "costing": "bus",
             "directions_options": {"units": "kilometers"},
         }
+        if ignore_oneways:
+            payload["costing_options"] = {"bus": {"ignore_oneways": True}}
 
         # The pause applies however the request turns out. It used to sit on
         # the success path only, which meant a router answering 429 or 5xx --
@@ -189,7 +262,7 @@ class ShapeCache:
 
     def __init__(self, path: Path) -> None:
         self.path = path
-        self._entries: dict[str, dict[str, list[str] | list[float]]] = {}
+        self._entries: dict[str, dict[str, list[str] | list[float] | bool]] = {}
         self._load()
 
     def _load(self) -> None:
@@ -203,14 +276,21 @@ class ShapeCache:
             logger.warning("could not read shape cache at %s, starting empty", self.path)
             self._entries = {}
 
+    def is_repaired(self, key: str) -> bool:
+        """Whether the detours of a cached sequence were already looked at."""
+        return bool(self._entries.get(key, {}).get("repaired"))
+
     def get(self, key: str) -> tuple[list[str], list[float]] | None:
         entry = self._entries.get(key)
         if entry is None:
             return None
         return list(entry["legs"]), list(entry["lengths"])  # type: ignore[arg-type]
 
-    def put(self, key: str, legs: list[str], lengths: list[float]) -> None:
-        self._entries[key] = {"legs": legs, "lengths": lengths}
+    def put(self, key: str, legs: list[str], lengths: list[float], repaired: bool = False) -> None:
+        entry: dict[str, list[str] | list[float] | bool] = {"legs": legs, "lengths": lengths}
+        if repaired:
+            entry["repaired"] = True
+        self._entries[key] = entry
 
     def prune(self, live_keys: set[str]) -> int:
         """Forget sequences no timetable uses any more."""
